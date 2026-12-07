@@ -1,0 +1,10 @@
+node_modules/
+app.zip
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan*
+.env
+# 変数の値は手元にだけ置く。例は terraform.tfvars.example（名前が合わないので除外されない）
+terraform.tfvars
+*.auto.tfvars

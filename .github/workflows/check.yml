@@ -1,0 +1,145 @@
+name: check
+
+# マージ前検査。壊れた構成がマージされないことと、app/ の振る舞いが黙って変わらないことを見張る。
+#
+# preview.yml の「検査の結論を確かめる」step との契約（変えるときはその step も同時に変える）:
+#   - その step は PR の head.sha に付いた check run `static` と `test` の結論を読み、
+#     両方が success でなければ払い出さない。check run の名前は job id から付くので、
+#     job id はちょうど `static` と `test` にし、job に name: を書かない。matrix も使わない
+#     （matrix にすると check run 名に値が付いて `static (x)` のようになり、その step が見つけられない）
+#   - 走らない回があるとその step は 60 秒待って失敗し、スキップされると skipped で即失敗する。
+#     そのため paths フィルタも job の if: も置かない。どの PR のどの push でも必ず両方が走る
+#
+# このテンプレートは branch protection も ruleset も設定しないので、この検査が落ちても
+# マージそのものは止まらない（リポジトリのプランによってはどちらも使えない）。機械が止めるのは
+# 「検査の結論を確かめる」step を通じた払い出しまでで、マージ前に両方が success であることは人が確かめる。
+# 使えるプランなら、static と test を required status checks にするとマージも止められる。
+#
+# AWS には一切触れない。資格情報も OIDC（id-token）も secrets も使わない。
+# 検査は課金ゼロで回るべきもので、権限を持たせる理由が無い。権限が無ければ、
+# 検査の中身を書き換えられても AWS 側には何も起こせない。
+#
+# アクションの参照はすべてコミット SHA に固定し、横にタグをコメントで書く（preview.yml と同じ SHA）。
+# Terraform と actionlint の版も固定する。上流の更新で検査の結果が変わると、
+# 落ちた原因が自分の変更か上流の変更かを切り分けられなくなる。
+on:
+  # types を書かない = 既定の opened / synchronize / reopened。
+  # labeled を足さないのは、preview:approve を付けた瞬間に同じ head.sha で検査が走り直し、
+  # 「検査の結論を確かめる」step が「実行中」を待つことになるから
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  # 連続 push で古い検査を走らせ続けない。取り消された古い run は前の head.sha に付くので、
+  # 最新の head.sha だけを見る「検査の結論を確かめる」step の判定には影響しない
+  group: check-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    # 検査は作者の環境では数十秒で終わった（目安）。ハングしたときに Actions の利用時間
+    # （プランによっては月ごとの上限がある）を食い潰さない上限
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          # preview.yml / preview-destroy.yml と同じ版。版が違うと fmt の整形規則がずれうる
+          terraform_version: 1.15.7
+          # wrapper は終了コードと出力を包むので、素の terraform の終了コードで判定するために切る
+          terraform_wrapper: false
+
+      - name: terraform fmt -check（bootstrap / preview）
+        # 両モジュールの結果を 1 回の実行で見せたいので、片方が落ちても続けてもう片方も確かめ、
+        # 最後に 1 つでも落ちていれば step を落とす（結果を飲み込むための || ではない）
+        run: |
+          set -uo pipefail
+          FAILED=""
+          for dir in bootstrap preview; do
+            if ! terraform -chdir="$dir" fmt -check; then
+              FAILED="$FAILED $dir"
+            fi
+          done
+          if [ -n "$FAILED" ]; then
+            echo "::error::terraform fmt -check で整形の崩れがある:${FAILED}（手元で terraform fmt を当てて commit する）"
+            exit 1
+          fi
+
+      - name: terraform init -backend=false + validate（bootstrap / preview）
+        # -backend=false: state にも AWS にも触れずに構成の妥当性だけを見る（preview の S3 backend を初期化しない）
+        # -lockfile=readonly: commit 済みの .terraform.lock.hcl の版とハッシュで provider を取る。
+        #   lock と食い違えば init が落ちる。lock を CI で書き換えて黙って通すことはしない
+        run: |
+          set -euo pipefail
+          for dir in bootstrap preview; do
+            echo "::group::$dir"
+            terraform -chdir="$dir" init -backend=false -input=false -lockfile=readonly
+            terraform -chdir="$dir" validate
+            echo "::endgroup::"
+          done
+
+      - name: actionlint を取得して照合する
+        id: actionlint
+        # 版を固定し、公式リリースの checksums.txt（actionlint_1.7.12_checksums.txt）に載っている
+        # linux_amd64 の tar.gz の sha256 と照合してから展開する。照合に失敗したら sha256sum -c が
+        # 0 以外で終わり、step が落ちる。上げるときは版と sha256 を両方直す
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          TARBALL="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          DEST="$RUNNER_TEMP/actionlint-${ACTIONLINT_VERSION}"
+          mkdir -p "$DEST"
+          curl -fsSL --retry 3 -o "$DEST/$TARBALL" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${TARBALL}"
+          echo "${ACTIONLINT_SHA256}  $DEST/$TARBALL" | sha256sum -c -
+          tar -xzf "$DEST/$TARBALL" -C "$DEST" actionlint
+          "$DEST/actionlint" -version
+          echo "bin=$DEST/actionlint" >> "$GITHUB_OUTPUT"
+
+      - name: actionlint（.github/workflows/ の全ファイル・shellcheck 連携あり）
+        # actionlint は shellcheck が PATH に無いと shellcheck の検査を黙って飛ばす。
+        # それでは「shellcheck の指摘でも落ちる」が成り立たないので、無ければここで落とし、
+        # あればパスを明示して渡す。shellcheck はランナー（ubuntu-latest）の同梱品で、版は固定されない。
+        # 同梱品の版が上がって新しい指摘が出たら、それはこの検査が落ちる理由として扱う
+        env:
+          ACTIONLINT: ${{ steps.actionlint.outputs.bin }}
+        run: |
+          set -euo pipefail
+          if ! SHELLCHECK=$(command -v shellcheck); then
+            echo "::error::shellcheck がランナーに無い。actionlint の shellcheck 連携が効かないので止める"
+            exit 1
+          fi
+          "$SHELLCHECK" --version
+          "$ACTIONLINT" -color -shellcheck="$SHELLCHECK"
+
+  test:
+    # static と依存させない（needs: を置かない）。並列に走らせて「検査の結論を確かめる」step の待ち時間（60 秒）に収めやすくする
+    runs-on: ubuntu-latest
+    # テストは子プロセスの待ちと HTTP 呼び出しに上限を置いているが、それでも止まった場合の上限
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          # preview.yml と同じ版。払い出す zip を作る Node とテストを走らせる Node を揃える
+          node-version: 24
+          # 依存は express だけで、取得は作者の環境で数秒だった（目安）。キャッシュの有無で結果や所要時間がぶれないよう使わない。
+          # v5 は package.json を見て自動でキャッシュを有効にするので、明示的に切る
+          package-manager-cache: false
+
+      - name: npm ci
+        working-directory: app
+        run: npm ci
+
+      - name: npm test
+        # 1 本でも落ちれば npm test が 0 以外で終わり、job が failure になる。
+        # その failure は「検査の結論を確かめる」step を通じて払い出しを止める。continue-on-error も || true も置かない
+        working-directory: app
+        run: npm test

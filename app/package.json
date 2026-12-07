@@ -1,0 +1,17 @@
+{
+  "name": "preview-lab-app",
+  "private": true,
+  "version": "1.0.0",
+  "description": "A small inventory web app used as the preview target for per-PR AWS Lambda Web Functions environments",
+  "license": "MIT",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "express": "^5.1.0"
+  }
+}
