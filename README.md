@@ -47,6 +47,8 @@ Close the pull request, or remove the label
      -> fails the job if the endpoint is still listed
 ```
 
+Right after assuming the role, both workflows mask the AWS account ID in the rest of the job log, because Terraform prints ARNs that contain it. This matters if your copy of the repository is public.
+
 ## Repository layout
 
 | Path | What it is | Who runs it |

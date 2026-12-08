@@ -138,6 +138,25 @@ jobs:
           aws-region: ${{ vars.AWS_REGION }}
           role-session-name: preview-pr-${{ github.event.pull_request.number }}
 
+      - name: アカウント ID をログで伏せる
+        # terraform は account を含む ARN をそのまま表示する。テンプレートから public リポジトリを作ると
+        # Actions のログは誰でも読めるので、ここから後の出力ではアカウント ID を *** にする。
+        # 長い ID は「先頭 39 文字...末尾」に切って表示され、残る桁数はリージョン名と関数名の長さで変わるので、
+        # 先頭と末尾の 6 桁以上の部分も伏せる
+        run: |
+          set -euo pipefail
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          if ! [[ "$ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
+            echo "::error::アカウント ID を取れなかった。伏せられないまま terraform を走らせない"
+            exit 1
+          fi
+          echo "::add-mask::$ACCOUNT_ID"
+          for len in 6 7 8 9 10 11; do
+            echo "::add-mask::${ACCOUNT_ID:0:len}"
+            echo "::add-mask::${ACCOUNT_ID: -len}"
+          done
+          echo "アカウント ID をこれ以降のログで伏せる"
+
       - name: zip 置き場のバージョニングを確かめる
         # コードは S3 の特定バージョンから読まれる。バージョニングが切れていると
         # 原因の読みにくいエラーで落ちるので、先に確かめる
