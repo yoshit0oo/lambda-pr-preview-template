@@ -216,16 +216,14 @@ If Lambda created the log groups before `bootstrap/` declared them (for example,
 
 ## Known limitations
 
-- These changes have **not been tried against real AWS** yet; they were checked with `terraform validate` and `actionlint` only:
-  - `profile` defaulting to `null` (authentication through the standard credential chain).
-  - The CI role's trust policy narrowed to the `pull_request` event (both `sub` formats end in `:pull_request` instead of `:*`).
-  - `create_oidc_provider = false` (using an existing OIDC provider).
-  - Passing `vars.AWS_REGION` to `preview/` as `region`, so that the backend, the S3 calls and the `awscc` provider all use the same region.
+- **Tried against real AWS once, in `ap-northeast-1` (Tokyo) only.** That run, from a repository created with this template, confirmed:
+  - Authentication through the standard credential chain (`profile` defaulting to `null`, with `AWS_PROFILE` set).
+  - OIDC `AssumeRole` with the CI role's trust policy narrowed to the `pull_request` event. Only the newer `sub` format (`repo:OWNER@OWNER-ID/REPO@REPO-ID:pull_request`) was exercised; the older format was not.
+  - `vars.AWS_REGION` reaching the backend, the S3 calls and the `awscc` provider as the same region.
+- **`create_oidc_provider = false`** (using an existing OIDC provider) has not been tried against real AWS. It was checked with `terraform validate` only.
 - **Pull requests from forks** are expected to stop at the "settings present" check, because GitHub does not pass repository secrets or OIDC tokens to workflows triggered by pull requests from forks. This has not been tested.
 - **Lock file hashes cover two platforms only** (`linux_amd64` and `windows_amd64`). On another platform (for example macOS), `terraform init -lockfile=readonly` may fail; run `terraform providers lock` for your platform in your own copy.
-- **Only `ap-northeast-1` (Tokyo) has been tried.**
 - The IAM action names granted to the CI role for Lambda Web Functions were inferred from naming patterns, not taken from the Service Authorization Reference. Deploy, redeploy, endpoint listing and teardown worked with them. If you add operations and get `AccessDenied`, add the action name from the error message (see the comment in `bootstrap/main.tf`).
-- The format of the Cloud Control identifier for `AWS::Lambda::WebFunctionEndpoint`, used by the second leftover check in `preview-destroy.yml`, has not been confirmed.
 - Whether an idle preview costs nothing at all has not been measured.
 
 ## License
