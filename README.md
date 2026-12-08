@@ -224,7 +224,6 @@ If Lambda created the log groups before `bootstrap/` declared them (for example,
 - **Pull requests from forks** are expected to stop at the "settings present" check, because GitHub does not pass repository secrets or OIDC tokens to workflows triggered by pull requests from forks. This has not been tested.
 - **Lock file hashes cover two platforms only** (`linux_amd64` and `windows_amd64`). On another platform (for example macOS), `terraform init -lockfile=readonly` may fail; run `terraform providers lock` for your platform in your own copy.
 - The IAM action names granted to the CI role for Lambda Web Functions were inferred from naming patterns, not taken from the Service Authorization Reference. Deploy, redeploy, endpoint listing and teardown worked with them. If you add operations and get `AccessDenied`, add the action name from the error message (see the comment in `bootstrap/main.tf`).
-- Whether an idle preview costs nothing at all has not been measured.
 
 ## License
 
