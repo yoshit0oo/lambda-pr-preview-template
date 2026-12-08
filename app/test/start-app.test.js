@@ -1,6 +1,4 @@
-// 起動ヘルパー自身のテスト。
-// ヘルパーが失敗を黙って待ち続けたり、子プロセスを残したりすると、app.test.js の結果が
-// 信用できなくなる。そこでヘルパーの 2 つの約束だけを先に確かめる。
+// 起動ヘルパー自身のテスト。ここが壊れると app.test.js の結果を信用できない
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { startApp, READY_TIMEOUT_MS } = require("./helpers/start-app.js");
@@ -9,7 +7,6 @@ test("存在しないエントリを起動させると、待ちの上限より�
   const startedAt = Date.now();
   await assert.rejects(startApp({ entry: "does-not-exist.js" }), (err) => {
     assert.match(err.message, /起動前に終了/);
-    // 子の標準エラー出力（モジュールが見つからない旨）を添えて返す
     assert.match(err.message, /does-not-exist\.js/);
     return true;
   });

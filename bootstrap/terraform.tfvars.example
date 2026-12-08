@@ -1,29 +1,25 @@
-# bootstrap の変数の例。terraform.tfvars に写して、自分の値に置き換える。
-# terraform.tfvars は .gitignore で除外してある（commit しない）。
-# 値はすべて例で、実在のアカウントやリポジトリを指していない。
+# terraform.tfvars に写して自分の値に置き換える（terraform.tfvars は .gitignore 済み）。値はすべて例。
 
 # プレビューを払い出す GitHub リポジトリ（必須）
 repo_owner = "your-github-owner"
 repo_name  = "your-repo-name"
 
-# 上のリポジトリの数値 ID（必須）。リポジトリのフォルダで次のように取る:
+# 上のリポジトリの数値 ID（必須）。リポジトリのフォルダで次のように取る（TF_VAR_repo_owner_id / TF_VAR_repo_id で渡してもよい）
 #   gh api repos/:owner/:repo --jq .owner.id
 #   gh api repos/:owner/:repo --jq .id
-# 環境変数 TF_VAR_repo_owner_id / TF_VAR_repo_id で渡してもよい
 repo_owner_id = 123456789
 repo_id       = 987654321
 
-# 以下は任意。書かなければ既定値になる
+# 以下は任意。書かなければ既定値
 
-# AWS のリージョン（既定 ap-northeast-1）。GitHub の variable AWS_REGION にも同じ値を入れる
+# リージョン。GitHub の variable AWS_REGION にも同じ値を入れる
 # region = "ap-northeast-1"
 
-# AWS CLI の名前付き profile（既定 null = 環境変数や既定の profile など、標準の探し方に任せる）
+# AWS CLI の名前付き profile。書かなければ環境変数など標準の探し方に任せる
 # profile = "your-profile"
 
-# AWS 上の物理名の接頭辞とタグ Project の値（既定 preview-lab）
+# AWS 上の物理名の接頭辞とタグ Project の値
 # name_prefix = "preview-lab"
 
-# GitHub Actions の OIDC プロバイダを新しく作るか（既定 true）。
-# アカウントにすでにある場合は false にして既存のものを使う（destroy でも消さない）
+# GitHub Actions の OIDC プロバイダがアカウントに既にあるなら false（既定 true。false なら作らず、destroy でも消さない）
 # create_oidc_provider = false

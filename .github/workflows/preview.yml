@@ -1,16 +1,9 @@
 name: preview
 
-# PR のプレビュー環境を払い出す。
-#
-# 課金が動く操作なので、**preview:approve ラベルが付いている PR でだけ**走る。
-# リポジトリのプランによっては Environments の protection rules（required reviewers）が使えないので、
-# どのプランでも同じに動くよう、人の合図をラベルにしている。
-#
-# AWS の資格情報は 1 つも登録しない（OIDC で短命トークンを取る）。
-#
-# アクションの参照はすべてコミット SHA に固定し、横にタグをコメントで書く。
-# メジャータグ参照のままだと、上流がタグを付け替えたときにこちらの変更なしで CI の挙動が変わり、
-# 計測値がいつの実装のものか言えなくなる。上げるときは SHA とタグのコメントを両方直す。
+# PR のプレビュー環境を払い出す。課金が動くので preview:approve ラベルが付いた PR でだけ走る。
+# Environments の required reviewers はプランによって使えないので、人の合図をラベルにしている。
+# AWS の資格情報は登録せず、OIDC で短命トークンを取る。
+# アクションはコミット SHA に固定する（タグは上流で付け替えられる）。上げるときは横のタグも直す。
 on:
   pull_request:
     # 既定は opened / synchronize / reopened。ラベルを付けた瞬間にも走らせたいので labeled を足す
@@ -20,7 +13,7 @@ permissions:
   contents: read
   id-token: write # これが無いと OIDC のトークンを要求できない
   pull-requests: write # プレビュー URL を PR にコメントする
-  checks: read # 「検査の結論を確かめる」step が Checks API で check.yml の結論を読む（AWS の権限ではない）
+  checks: read # check.yml の結論を読む（AWS の権限ではない）
 
 concurrency:
   # 連続 push で apply が二重に走らないようにする
@@ -31,25 +24,12 @@ jobs:
   deploy:
     if: contains(github.event.pull_request.labels.*.name, 'preview:approve')
     runs-on: ubuntu-latest
-    # job の上限時間。既定の 360 分のままだと、apply が AWS 側の待ちで止まったときに
-    # 払い出しが失敗していると分かるのが 6 時間後になる。revision と endpoint の作成は
-    # 作者の環境では合わせて数十秒で終わった（目安で、リージョンや AWS 側の混み具合で延びうる）。
-    # 30 分はその目安に対して未知の待ちの余裕を大きく残した値
     timeout-minutes: 30
     steps:
       - name: 検査の結論を確かめる（払い出しの前提条件）
-        # リポジトリのプランや設定によっては、branch protection や ruleset で
-        # 「検査が落ちたらマージできない」を機械で強制できない。どの場合でも効くように、
-        # **検査を通っていない版は払い出さない**ことで、検査の結論を払い出しの前提条件にする。マージは止められない。
-        #
-        # check.yml との契約: 読むのは check.yml の job である check run で、名前は `static` と `test`。
-        # check.yml の job に別の name を付けると、ここは永久に「未開始」と判定して止まる。
-        # 変えるときはこの step も同時に変える。
-        #
-        # 待ち方: ラベルを付けた時点で check.yml がまだ走っているのは普通に起きるので、
-        # 10 秒間隔で最大 6 回（60 秒）読む。check.yml が起動してから static と test の両方が終わるまでは、
-        # 作者の環境での目安で 30 秒前後だった。push と同時に走り出した回でも 60 秒の待ちに収まったが、
-        # ランナーの空き具合によっては延びうる（収まらなかったときの扱いは step の最後のコメントを参照）。
+        # 検査を通った版だけ払い出す。マージは止められないので、検査の結論を払い出しの前提条件にする。
+        # check.yml の job `static` と `test` を check run の名前で読む。名前を変えるときはここも直す。
+        # ラベルを付けた時点で check.yml がまだ走っていることがあるので、10 秒おきに最大 60 秒待つ。
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -57,11 +37,9 @@ jobs:
         run: |
           set -euo pipefail
           for i in $(seq 1 6); do
-            # filter=latest で、同じ名前の check run は最新のものだけにする。
-            # app.slug で GitHub Actions が作った check run に限る（外部の CI が同じ名前を使っても混ざらない）
+            # app.slug で GitHub Actions の check run に限る（外部 CI の同名の check run と混ざらない）
             if ! RUNS=$(gh api "repos/$REPO/commits/$HEAD_SHA/check-runs?filter=latest&per_page=100" \
               --jq '[.check_runs[] | select(.app.slug == "github-actions" and (.name == "static" or .name == "test")) | {name, status, conclusion}]'); then
-              # 読めなかったことを「未完了」と読み替えて待ち続けない。読めないなら止める
               echo "::error::Checks API を読めなかった（try $i）。権限（checks）か GitHub 側の障害を確かめる"
               exit 1
             fi
@@ -95,18 +73,12 @@ jobs:
             fi
           done
 
-          # やり直しの案内は「Re-run jobs」にする。ラベルの付け直しを勧めない。払い出し済みの PR に
-          # push してここで止まった場合、ラベルを外すと preview-destroy.yml が生きているプレビューを消し、
-          # endpoint のドメイン名は恒久的に retire される（やり直しのつもりで URL が死ぬ）。
-          # ここで止まる回が続くようなら、待ち時間を延ばすか check.yml の完了を引き金にする形
-          # （workflow_run）に変えるかを、そのときの check.yml の所要時間を見て決める
           echo "::error::検査がまだ走っている（60 秒待っても static と test の結論がそろわなかった。この commit で check.yml が起動していない、または job 名が static / test でない場合もここで止まる）"
           echo "::error::やり直すときは、check.yml が終わってから Actions のこの run で「Re-run jobs」を押す。ラベルの付け直しはしない（払い出し済みの PR でラベルを外すと、生きているプレビューが片付けられて URL が使えなくなる）"
           exit 1
 
       - name: 設定がそろっているか確かめる
-        # secrets と variable の投入は人の手作業で、抜けが起きる。AWS の呼び出しに進んでから
-        # 曖昧なエラーで落ちるより、ここで欠けているものを**全部名指しして**落とす。値そのものは出さない。
+        # AWS を呼ぶ前に、欠けている secrets / variable を全部名指しして落とす（値は出さない）
         env:
           AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
           EXEC_ROLE_ARN: ${{ secrets.EXEC_ROLE_ARN }}
@@ -133,14 +105,12 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 24
-          # t_pkg（zip 作成の秒数）は計測の対象。依存のキャッシュが乗ると代表的な値にならないので使わない。
-          # v5 は package.json を見て自動でキャッシュを有効にするので、明示的に切る
+          # t_pkg（zip 作成の秒数）がキャッシュでぶれないよう切る。v5 は package.json を見て自動で有効にする
           package-manager-cache: false
 
       - name: OIDC トークンの sub を確認する（トークン本体は出さない）
-        # 2026-07-15 以降に作ったリポジトリは sub が immutable 形式
-        # （repo:OWNER@OWNER-ID/REPO@REPO-ID:...）になり、それより前のリポジトリは旧形式（repo:OWNER/REPO:...）のまま。
-        # bootstrap の信頼ポリシーは両方を許すが、AssumeRole が落ちたときに実物と見比べられるよう、claim だけ抜いて出す
+        # 2026-07-15 以降に作ったリポジトリは sub が immutable 形式（repo:OWNER@OWNER-ID/REPO@REPO-ID:...）になる。
+        # bootstrap の信頼ポリシーは旧形式（repo:OWNER/REPO:...）も許す。AssumeRole が落ちたときに見比べるため claim だけ出す
         run: |
           TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r '.value')
@@ -159,7 +129,6 @@ jobs:
           {
             echo "key=previews/pr-${{ github.event.pull_request.number }}/${{ github.event.pull_request.head.sha }}.zip"
             echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            # 計測は単調増加クロックではない（壁時計の差）。負になったら「計測値を確かめる」step で異常として注記する
             echo "t_pkg=$(( $(date +%s) - START ))"
           } >> "$GITHUB_OUTPUT"
 
@@ -170,17 +139,12 @@ jobs:
           role-session-name: preview-pr-${{ github.event.pull_request.number }}
 
       - name: zip 置き場のバージョニングを確かめる
-        # コードは S3 の特定バージョンから読まれるので、バージョニングが切れていると
-        # versionId が取れず払い出しが落ちる。そのときのエラーは put-object か Terraform の変数検証に出て、
-        # 原因が「バージョニングが切れている」ことだと読み取りにくい。前提として名指しで落とす。
-        #
-        # 失敗の文面にバケット名を出さない（公開面の方針）。AWS CLI 自身のエラー出力に出るバケット名は
-        # secrets の値なので、GitHub がログ上で伏せる。
+        # コードは S3 の特定バージョンから読まれる。バージョニングが切れていると
+        # 原因の読みにくいエラーで落ちるので、先に確かめる
         env:
           PKG_BUCKET: ${{ secrets.PKG_BUCKET }}
         run: |
           set -euo pipefail
-          # 呼び出し自体の失敗も落とす。「確かめられなかった」を「有効」と読み替えない
           if ! STATUS=$(aws s3api get-bucket-versioning --bucket "$PKG_BUCKET" --query Status --output text); then
             echo "::error::zip 置き場のバージョニングの状態を読めなかった（CI ロールの s3:GetBucketVersioning と PKG_BUCKET の値を確かめる）"
             exit 1
@@ -212,8 +176,7 @@ jobs:
       - name: プレビューを払い出す（revision + endpoint だけ）
         id: tf
         working-directory: preview
-        # region は backend と provider の両方に同じ vars.AWS_REGION を渡す。
-        # backend だけに渡すと、state は選んだリージョンに置かれるのに awscc provider は
+        # region は backend と provider の両方に渡す。backend だけだと awscc provider は
         # preview/main.tf の既定のリージョンを向き、リソースが別のリージョンに作られる
         run: |
           terraform init -input=false \
@@ -236,28 +199,19 @@ jobs:
             echo "url=$(terraform output -raw preview_url)"
           } >> "$GITHUB_OUTPUT"
 
-          # 区間を分ける。revision_ready_at / endpoint_ready_at は preview/main.tf の output で、
-          # timestamp() が返す RFC 3339（UTC・秒精度）。apply を 1 回のまま区間を分けるための材料。
-          # output が apply の終わりでまとめて評価されると 2 つが同じ時刻になり区間は分かれない
-          # （判定の仕方は preview/main.tf の「払い出しの区間計測」に書いてある）
+          # revision_ready_at / endpoint_ready_at は preview/main.tf の output（timestamp()・UTC 秒精度）。apply 1 回のまま区間を分ける
           REV_EPOCH=$(date -u -d "$(terraform output -raw revision_ready_at)" +%s)
           EP_EPOCH=$(date -u -d "$(terraform output -raw endpoint_ready_at)" +%s)
           {
             echo "t_revision=$(( REV_EPOCH - START ))"
             echo "t_endpoint=$(( EP_EPOCH - REV_EPOCH ))"
-            # 「本当に応答するか確かめる」step で t_boot_gap（endpoint Active → 実行環境が立った時刻）を出すのに使う
             echo "endpoint_ready_epoch=$EP_EPOCH"
           } >> "$GITHUB_OUTPUT"
 
       - name: 本当に応答するか確かめる（Active は起動の保証ではない）
         id: health
-        # 公式も「Lambda はサーバーが listen したことを検証しない」と書いている。
-        # endpoint が Active でもリクエストが通らないことがあるので、ここで当てる。
-        #
-        # 200 だけでは足りない。/healthz の形が黙って変わると払い出しの成否判定が意味を失うので、
-        # 本文の JSON まで見る: ok が true で、sha がこの PR の head.sha の先頭 7 文字と一致すること
-        # （app は GIT_SHA の先頭 7 文字を返す）。毎回得た sha を出すのは、
-        # 前の revision が応答している状況をログで見分けるため。
+        # Lambda は listen の開始を検証しないので、endpoint が Active でも応答するとは限らない。
+        # 200 に加えて本文の ok が true で、sha が head.sha の先頭 7 文字と一致するまで見る（前の revision の応答と見分ける）
         env:
           URL: ${{ steps.tf.outputs.url }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -284,13 +238,11 @@ jobs:
             echo "try $i: http=$CODE ok=$OK_FIELD sha=$SEEN_SHA（期待 $WANT）"
 
             if [ "$CODE" = "200" ] && [ "$OK_FIELD" = "true" ] && [ "$SEEN_SHA" = "$WANT" ]; then
-              # t_boot_gap = 実行環境が立った時刻 − endpoint Active の時刻。
-              # 立った時刻は「応答を受け取った時刻 − uptime_ms」で逆算する（ネットワークの往復ぶん遅く出る）。
-              # endpoint_ready_at が秒精度なので、±1 秒の幅がある。負でも丸めない（「計測値を確かめる」step で異常として注記する）
+              # t_boot_gap =（応答を受けた時刻 − uptime_ms）− endpoint Active の時刻。往復ぶん大きめに出て、±1 秒の幅がある
               if [[ "$UPTIME_MS" =~ ^[0-9]+$ ]]; then
                 NOW_MS=$(date +%s%3N)
                 GAP_MS=$(( NOW_MS - UPTIME_MS - EP_EPOCH * 1000 ))
-                # bash の整数除算は 0 方向へ切り捨てて -0.4 秒を 0 にしてしまうので、awk で小数のまま出す
+                # bash の整数除算は -0.4 秒を 0 にするので、awk で小数のまま出す
                 T_BOOT_GAP=$(awk -v ms="$GAP_MS" 'BEGIN { printf "%.3f", ms / 1000 }')
               else
                 T_BOOT_GAP="不明（uptime_ms が整数でない）"
@@ -306,12 +258,8 @@ jobs:
 
       - name: endpoint の残り枠を数える（失敗させない）
         id: quota
-        # endpoint は 1 つの web function に 10 本まで（調整不可）。8 本以上ならコメントで知らせる。
-        # これは**枠の残りの目安**で、消し忘れの検知ではない（消し忘れは preview-destroy.yml の残存確認が落とす）。
-        # 残り枠が分からないことはプレビューが使えないことより軽いので、数えられなくても失敗させない。
-        # lambda-web の CLI の形（--function-name と応答の endpoints）は preview-destroy.yml の残存確認と同じ。
-        # 8〜10 本目の払い出しで、残り枠 2 / 1 / 0 本の注記が PR コメントに出ることは作者の環境で確かめた。
-        # 応答の形が将来変われば length() が型エラーになり「数えられなかった」に入る
+        # endpoint は 1 つの web function に 10 本まで（調整不可）。8 本以上なら PR コメントで知らせる。
+        # 枠の目安を出すだけなので、数えられなくても失敗させない（消し忘れは preview-destroy.yml が落とす）
         env:
           FUNCTION_NAME: ${{ secrets.FUNCTION_NAME }}
         run: |
@@ -331,9 +279,8 @@ jobs:
 
       - name: 計測値を確かめる（負なら異常として注記する・失敗させない）
         id: measure
-        # 計測は壁時計の差なので、時刻が戻ると負になりうる。負の値は 0 や正に丸めず、そのまま
-        # コメントに出して「計測が異常」と添える。丸めると、計測が壊れていたという事実が消え、
-        # 計測値を信頼してよいかを判定できなくなる。払い出しは成功しており、壊れているのは計測だけなので失敗させない。
+        # 計測は壁時計の差なので負になりうる。負の値は丸めずに出して注記する（丸めると計測が壊れた事実が消える）。
+        # 壊れているのは計測だけなので失敗させない
         env:
           T_PKG: ${{ steps.pkg.outputs.t_pkg }}
           T_UPLOAD: ${{ steps.upload.outputs.t_upload }}
@@ -349,7 +296,7 @@ jobs:
               -*) NEGATIVE="$NEGATIVE $pair" ;;
             esac
           done
-          # 注記は NOTE に貯めて、最後に 1 回だけ $GITHUB_OUTPUT に書く（同じキーを 2 回書かない）
+          # $GITHUB_OUTPUT に同じキーを 2 回書かないよう、注記は NOTE に貯めて最後に 1 回だけ書く
           NOTE=""
           if [ -n "$NEGATIVE" ]; then
             echo "::warning::計測が異常（負の値:${NEGATIVE}）"
@@ -358,14 +305,8 @@ jobs:
             echo "負の区間は無い"
           fi
 
-          # t_endpoint が 0 秒のときも注記する。revision_ready_at と endpoint_ready_at は timestamp() の output で、
-          # apply の終わりにまとめて評価されると同時刻になり、差が 0 になる（preview/main.tf の「払い出しの区間計測」を参照）。
-          # 作者の環境（このワークフローと .terraform.lock.hcl が固定する Terraform と provider の版）では
-          # 区間は分かれていたが、版を上げて評価の順が変わったときに、
-          # 区間が分かれていない数字が黙って計測値として扱われるのを防ぐため、保険として残す。
-          # 0 は負ではないので上の判定に掛からない。
-          # 本当に 1 秒未満で Active になった可能性もあるので、失敗はさせず疑いとして添える。
-          # 下の ZERO_NOTE の文面は PR コメントに出る出力なので、このコメントとは別に扱う
+          # t_endpoint が 0 秒なら、2 つの timestamp() が apply の終わりにまとめて評価され、区間が分かれていない疑いがある。
+          # 本当に 1 秒未満だった可能性もあるので、失敗させず注記する
           if [ "$T_ENDPOINT" = "0" ]; then
             echo "::warning::t_endpoint が 0 秒。revision と endpoint の区間が分かれていない疑いがある"
             ZERO_NOTE="⚠️ t_endpoint が 0 秒: revision と endpoint の区間が分かれていない疑いがある（timestamp() の評価時刻が未確認）。t_revision に両方の区間が入っている可能性がある"

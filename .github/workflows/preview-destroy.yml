@@ -1,9 +1,7 @@
 name: preview-destroy
 
-# PR を閉じたら（またはラベルを外したら）プレビューを片付ける。
-#
-# pull_request の既定の activity types は opened / synchronize / reopened なので、
-# closed は明示的に足さないと走らない。マージでもクローズでも同じ closed が飛ぶ。
+# PR を閉じたら（または preview:approve を外したら）プレビューを片付ける。
+# closed は既定の activity types に無いので明示する。マージでもクローズでも closed が飛ぶ。
 on:
   pull_request:
     types: [closed, unlabeled]
@@ -25,20 +23,11 @@ jobs:
       github.event.action == 'closed' ||
       github.event.label.name == 'preview:approve'
     runs-on: ubuntu-latest
-    # job の上限時間。既定の 360 分のままだと、destroy が AWS 側の待ちで止まったときに
-    # 片付けが終わっていないと分かるのが 6 時間後になる。endpoint と revision の削除は
-    # 作者の環境では数十秒で終わった（目安で、リージョンや AWS 側の混み具合で延びうる）。
-    # 30 分はその目安に対して未知の待ちの余裕を大きく残した値。上限で切れたら job は失敗として残り、
-    # 片付けが終わったとは読まれない（残存は手元から AWS 側を見て確かめる）
     timeout-minutes: 30
     steps:
       - name: 設定がそろっているか確かめる（preview.yml と同じ形）
-        # secrets と variable の投入は人の手作業で、抜けが起きる。片付けは PR を閉じるたびに無条件で走るので、
-        # 欠けていると AWS の認証か terraform init で曖昧なエラーになって落ちる
-        # （たとえば AWS_ROLE_ARN が空だと、configure-aws-credentials が
-        # `Could not load credentials from any providers` で落ち、設定の欠けが原因だと読み取りにくい）。
-        # AWS に触る前に、このワークフローが使うものの中で欠けているものを**全部名指しして**落とす。
-        # 値そのものは出さない。
+        # 片付けは PR を閉じるたびに走る。secrets や variable が欠けていると原因の読みにくいエラーで落ちるので、
+        # AWS に触る前に欠けているものを全部名指しして落とす（値は出さない）
         env:
           AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
           TFSTATE_BUCKET: ${{ secrets.TFSTATE_BUCKET }}
@@ -60,8 +49,6 @@ jobs:
           fi
           echo "secrets 5 本と variable 1 本はそろっている"
 
-      # アクションの参照はコミット SHA に固定し、横にタグをコメントで書く（preview.yml と同じ版）。
-      # メジャータグのままだと上流の付け替えでこちらの変更なしに挙動が変わる
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
@@ -78,8 +65,8 @@ jobs:
       - name: プレビューを片付ける
         id: tf
         working-directory: preview
-        # region は backend と provider の両方に同じ vars.AWS_REGION を渡す（preview.yml と同じ理由）。
-        # provider だけ既定のリージョンを向くと、選んだリージョンにある endpoint と revision を消せない
+        # region は backend と provider の両方に渡す。
+        # provider が既定のリージョンを向くと、選んだリージョンの endpoint と revision を消せない
         run: |
           terraform init -input=false \
             -backend-config="bucket=${{ secrets.TFSTATE_BUCKET }}" \
@@ -91,8 +78,7 @@ jobs:
             exit 0
           fi
           START=$(date +%s)
-          # endpoint → revision の順で消える（トラフィックが乗っている revision は消せないため、
-          # 依存の順に任せる）。zip を先に消すと revision が恒久的に Failed になるので触らない
+          # endpoint → revision の順は依存に任せる。zip は消さない（先に消すと revision が恒久的に Failed になる）
           terraform destroy -input=false -auto-approve \
             -var "region=${{ vars.AWS_REGION }}" \
             -var "function_name=${{ secrets.FUNCTION_NAME }}" \
@@ -107,44 +93,17 @@ jobs:
           echo "removed=yes" >> "$GITHUB_OUTPUT"
 
       - name: 残っていないか確かめる
-        # removed=none（state が空で何もしなかった回）でも走らせる。awscc の provider は
-        # ドリフトを検知できないので、state が空であることは AWS 側に残っていないことの根拠にならない。
-        # 以前はここに「removed が yes のときだけ」の条件があり、state が空の回は確認自体を飛ばしていた
+        # state が空の回でも走らせる。awscc provider はドリフトを検知できないので、
+        # state が空でも AWS 側に残っていることがある
         env:
           FUNCTION_NAME: ${{ secrets.FUNCTION_NAME }}
           PREVIEW_ID: pr-${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          # 消し忘れの定義は「認証なしの公開 HTTPS エンドポイントが残っていること」であり、
-          # 課金額がゼロでも残存は消し忘れとして扱う。だからこの step は
-          # **残っていたら job を落とす**。
-          #
-          # CLI の形: ListWebFunctionEndpoints の URI パラメータは `functionName` なので、CLI のフラグは
-          # `--function-name`（`--web-function-name` ではない）。応答の配列名は `endpoints`。
-          #
-          # 取得そのものが失敗した場合も落とす。標準エラーを捨てたり終了コードを成功に置き換えたりすると、
-          # 確かめられなかった回も「残っていない」と読める出力になる。「確かめられなかった」を
-          # 「残っていない」と読み替えた瞬間に、この検知は検知でなくなる。CLI に `lambda-web` サービスが
-          # 無い版だと落ちるが、黙って通すよりそのほうが正しい。
-          #
-          # 列挙は endpoint 型に対して行う。web function 本体は bootstrap が作る土台であり
-          # 片付けの対象ではないので、本体の存在を残存と判定しない
-          # （`AWS::Lambda::WebFunction` の残存は、bootstrap を destroy したあとに手元で確かめる）。
-          #
-          # 応答の形を確かめてから判定する。--query で名前だけ抜いて text で出す書き方だと、
-          # 配列名やフィールド名が実際の応答と違うときに JMESPath は null を返し、
-          # text 出力はそれを `None` と書く。`None` は `pr-<番号>` と一致しないので、
-          # 確かめていないのに「残っていない」と通ってしまう。
-          # そこで JSON のまま 1 回だけ取り、jq で「endpoints が配列であること」と
-          # 「配列の件数と endpointName が文字列の要素の件数が一致すること」を確かめる。
-          # どちらかが崩れていたら落とす。
-          #
-          # endpoint が 0 本のとき、API は `endpoints` を空の配列で返す（省略しない）ことは作者の環境で確かめた。
-          # プレビューを一度も払い出していない PR を閉じた回も、state が空の分岐からこの残存確認まで通って
-          # 成功することを同じく作者の環境で確かめた。
-          # 形が崩れたら落とす判定は、API の応答の形が変わったときの歯止めとして残す。
-          #
-          # 応答の本体はログに出さない（ARN を含みうる）。出すのは endpoint 名だけ。
+          # 認証なしの公開 endpoint が残っていれば、課金額がゼロでも消し忘れとして job を落とす。
+          # 取得の失敗や応答の形の崩れも落とす。--query と text 出力だと、形が違うとき `None` が出て
+          # 「残っていない」と素通りするので、JSON のまま取って jq で形を確かめる。
+          # 応答の本体はログに出さない（ARN を含みうる）。
           if ! EP_JSON=$(aws lambda-web list-web-function-endpoints \
             --function-name "$FUNCTION_NAME" --output json); then
             echo "::error::ListWebFunctionEndpoints を呼べなかった。確かめられなかった回を「残っていない」と読み替えない"
@@ -160,8 +119,7 @@ jobs:
           echo "この web function に残っている endpoint（$(jq '.endpoints | length' <<<"$EP_JSON") 本）:"
           echo "${REMAINING:-（なし）}"
 
-          # 他の PR のプレビューが生きているのは正常なので、判定は自分が消した
-          # `pr-<番号>` に限る。この装置の相関キーは `pr-<番号>` 1 本である。
+          # 他の PR のプレビューが生きているのは正常なので、判定は自分の `pr-<番号>` に限る
           for name in $REMAINING; do
             if [ "$name" = "$PREVIEW_ID" ]; then
               echo "::error::片付けたはずの endpoint $PREVIEW_ID が残っている。消し忘れとして扱う"
@@ -170,22 +128,9 @@ jobs:
           done
           echo "endpoint $PREVIEW_ID は残っていない"
 
-          # Cloud Control 側からも突き合わせる。こちらも失敗を吸収せず、出すだけでなく判定する。
-          #
-          # この型の list-resources は親の関数名を --resource-model で要求する。
-          # 渡さないと `required key [FunctionName] not found` で失敗し、片付けのたびにこの step が
-          # 「列挙できなかった」で job を落とす。渡すと、endpoint が 0 本でも
-          # ResourceDescriptions は空の配列で返る（どちらも作者の環境で確かめた）。関数名は上の endpoint 一覧と同じ
-          # secret の FUNCTION_NAME。JSON を jq で組むのは、値を文字列としてエスケープさせ、
-          # シェルの引用で JSON が壊れないようにするため。
-          #
-          # 未確認の点が 1 つある:
-          #   - AWS::Lambda::WebFunctionEndpoint の Identifier の形。親の関数名と endpoint 名を
-          #     `|` でつないだ複合 ID を想定し、`|` と `/` と空白で分けた要素のどれかが
-          #     自分の `pr-<番号>` と一致したら残存とみなす（ARN 形式でも拾えるよう `/` でも分ける）
-          #
-          # 上の endpoint 一覧と同じく、JSON のまま取って ResourceDescriptions が配列であることと、
-          # 配列の件数と Identifier が文字列の要素の件数が一致することを確かめてから判定する。
+          # Cloud Control からも突き合わせる。この型は --resource-model に親の関数名が要る
+          # （無いと `required key [FunctionName] not found` で落ちる）。
+          # Identifier の形は未確認なので、`|` と `/` で分けた要素のどれかが `pr-<番号>` なら残存とみなす。
           if ! CC_JSON=$(aws cloudcontrol list-resources --type-name AWS::Lambda::WebFunctionEndpoint \
             --resource-model "$(jq -cn --arg f "$FUNCTION_NAME" '{FunctionName: $f}')" \
             --output json); then
@@ -199,7 +144,7 @@ jobs:
             exit 1
           fi
           CC_IDS=$(jq -r '.ResourceDescriptions[].Identifier' <<<"$CC_JSON")
-          # Identifier に account を含む ARN が入っていてもログに残らないよう、12 桁の数字は伏せて出す
+          # Identifier に account を含む ARN が入ってもログに残らないよう、12 桁の数字は伏せる
           echo "Cloud Control から見た endpoint:"
           echo "${CC_IDS:-（なし）}" | sed -E 's/[0-9]{12}/<account>/g'
 

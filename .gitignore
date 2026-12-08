@@ -5,6 +5,6 @@ app.zip
 *.tfstate.*
 tfplan*
 .env
-# 変数の値は手元にだけ置く。例は terraform.tfvars.example（名前が合わないので除外されない）
+# 変数の値は手元だけに置く（terraform.tfvars.example は名前が違うので対象外）
 terraform.tfvars
 *.auto.tfvars

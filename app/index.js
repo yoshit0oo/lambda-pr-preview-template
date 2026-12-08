@@ -1,16 +1,6 @@
-// プレビュー対象の小さなアプリ。
-//
-// Lambda Web Functions に載せるうえで外せない約束が 2 つある:
-//   1. listen 先は Lambda が注入する AWS_LAMBDA_HTTP_ENDPOINT（host:port）から取る。
-//      固定ポートで待つと revision も endpoint も Active 表示のまま、リクエストが 1 本も届かない
-//      （Lambda は listen の開始を検証しない）
-//   2. エントリは既定でパッケージ直下の index.js。ハンドラーの概念は無い
-//
-// 「いま開いている版（revision）がどの PR のものか」を画面で見分けられるように、
-// PR 番号・コミット SHA・ビルド時刻を環境変数で受け、画面上部の帯に出す。
-//
-// endpoint は認証なしの公開 HTTPS で、URL を知っていれば誰でも書き込める。そのため
-// 画面に埋め込む値はすべてエスケープし、入力は受け付ける形を絞り、利用者の入力はログに出さない。
+// Lambda Web Functions では、注入される AWS_LAMBDA_HTTP_ENDPOINT（host:port）で listen する。
+// 固定ポートで待つと endpoint は Active のままリクエストが届かない（listen の開始は検証されない）。
+// 起動されるのはパッケージ直下の index.js で、ハンドラーは無い。
 const crypto = require("node:crypto");
 const express = require("express");
 
@@ -23,8 +13,7 @@ const META = {
   builtAt: process.env.BUILT_AT ?? "unknown",
 };
 
-// デモ用の在庫。あえてプロセス内に置く。実行環境が複数立つと、環境ごとに在庫が食い違うことを
-// 画面で確かめられる（Web Functions ではプロセス内の状態は共有されない）
+// 在庫はあえてプロセス内に置く。実行環境が複数立つと、環境ごとに別の在庫になる
 const items = [
   { id: 1, name: "詰め替え用インク", qty: 3 },
   { id: 2, name: "A4 コピー用紙", qty: 12 },
@@ -37,8 +26,7 @@ function log(obj) {
   console.log(JSON.stringify({ env_id: ENV_ID, preview: META.preview, ...obj }));
 }
 
-// HTML に埋め込む値は、利用者の入力も環境変数由来の値も必ずここを通す。
-// 環境変数は CI が PR の情報から組むが、値の中身までは保証しないので、入力と同じ扱いにする
+// endpoint は認証なしで公開される。HTML に埋め込む値は、環境変数由来のものも必ずここを通す
 function escapeHtml(value) {
   return String(value)
     .replaceAll("&", "&amp;")
@@ -48,10 +36,8 @@ function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
-// 数量は 0 以上の安全な整数（Number.MAX_SAFE_INTEGER まで）だけを受け付ける。
-// フォームからは文字列、JSON からは数値か文字列で届く。Number() にそのまま渡すと
-// "abc" が NaN、"" が 0、"1e3" が 1000 になって通ってしまうので、文字列は数字だけの並びに限る。
-// 未指定（undefined / null）は 1。受け付けられない値は null を返す
+// 0 以上の安全な整数だけ通し、未指定は 1、不正なら null。Number() 任せだと
+// "abc" が NaN、"" が 0、"1e3" が 1000 で通るので、文字列は数字だけの並びに限る
 function parseQty(raw) {
   if (raw === undefined || raw === null) return 1;
   let qty;
@@ -106,8 +92,7 @@ ${rows}</table>
 });
 
 app.post("/items", express.urlencoded({ extended: false }), (req, res) => {
-  // Content-Type も本文も無いリクエストでは、どちらのパーサーも動かず req.body が undefined のまま残る。
-  // そのまま読むと例外で 500 になるので、空の本文として扱い、下の検査で 400 にする
+  // 本文なしだと req.body が undefined のままで 500 になる。空として扱い 400 にする
   const body = req.body ?? {};
   const name = String(body.name ?? "").slice(0, 40);
   if (name === "") {
@@ -121,7 +106,7 @@ app.post("/items", express.urlencoded({ extended: false }), (req, res) => {
   }
   const id = items.length + 1;
   items.push({ id, name, qty });
-  // 品目名は出さない。認証なしの公開 endpoint なので、第三者が入力した文字列がそのままログに残る
+  // 第三者の入力がログに残らないよう、品目名は出さない
   log({ evt: "add", id, qty, count: items.length });
   res.redirect("/");
 });
@@ -144,7 +129,7 @@ app.get("/healthz", (_req, res) => {
 
 const injected = process.env.AWS_LAMBDA_HTTP_ENDPOINT;
 if (!injected) {
-  // ローカルで動かすときだけのフォールバック。Lambda 上では必ず注入される
+  // ローカル実行用。Lambda 上では必ず注入される
   const port = Number(process.env.PORT ?? 3000);
   app.listen(port, () => log({ evt: "boot", listen: `local:${port}` }));
 } else {

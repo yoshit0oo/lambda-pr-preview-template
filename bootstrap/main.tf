@@ -1,24 +1,13 @@
-// 1 回だけ手元から apply する土台。
-//
-// ここで作るもの: プレビュー用スタックの Terraform state を置く S3 バケット /
-// zip の置き場（バージョニング + Lambda サービスプリンシパルへのバケットポリシー）/
-// 共有の実行ロール / web function 本体 1 つ / GitHub Actions の OIDC プロバイダ（既存のものも使える）/
-// CI が AssumeRole する権限最小のロール。
-//
-// PR ごとに払い出すのは revision と endpoint だけ（../preview）。
-// 本体をここで 1 回作るのは、endpoint が「1 つの web function に 10 本まで」だから。
-//
-// apply は人が手元から行う。課金の起点になるリソースを作るので、plan の中身を確かめてから実行する。
-// state はローカルに置く（土台は CI から触らせない。CI のロールにはこの土台を変える権限が無い）。
-// 必須の変数は terraform.tfvars.example を写して埋める。
+// 手元から 1 回だけ apply する土台。PR ごとに作るのは revision と endpoint だけ（../preview）。
+// web function 本体をここで作るのは、endpoint が 1 つの web function に 10 本までだから。
+// state はローカルに置き、CI には触らせない（CI のロールにはこの土台を変える権限が無い）。
 
 terraform {
   required_version = ">= 1.12.0"
   required_providers {
     aws   = { source = "hashicorp/aws", version = "~> 6.0" }
     awscc = { source = "hashicorp/awscc", version = "~> 1.106" }
-    // random_id.suffix が使う。宣言しなくても公式 provider が暗黙に解決されて動くが、
-    // それだと版が実行日に依存する。版は .terraform.lock.hcl と合わせて固定する
+    // 宣言しなくても動くが、版を .terraform.lock.hcl で固定するために書く
     random = { source = "hashicorp/random", version = "~> 3.9" }
   }
 }
@@ -41,10 +30,6 @@ variable "name_prefix" {
   default     = "preview-lab"
 }
 
-// GitHub の OIDC トークンの sub を組むのに要る 4 つ。
-// 2026-07-15 以降に作った GitHub リポジトリは、sub が repo:OWNER@OWNER-ID/REPO@REPO-ID:... の immutable 形式になる。
-// それより前のリポジトリは旧形式 repo:OWNER/REPO:... のまま。信頼ポリシーは両方を許す（下の aws_iam_role.ci）。
-// 自分のリポジトリがどちらかは、preview.yml の「OIDC トークンの sub を確認する」step の出力で確かめられる。
 variable "repo_owner" {
   type        = string
   description = "プレビューを払い出す GitHub リポジトリの所有者（ユーザー名または Organization 名）"
@@ -55,9 +40,7 @@ variable "repo_name" {
   description = "プレビューを払い出す GitHub リポジトリの名前"
 }
 
-// 数値 ID は default を持たせず必須にする。default に直書きすると、リポジトリを作り直したときに
-// 信頼ポリシーが黙って合わなくなり、AssumeRole が原因の分かりにくい形で落ちる。
-// 値を渡さなければ apply の入口で止まるので、壊れ方が「黙って」から「明示的に」に変わる。
+// 数値 ID は既定値を置かない。リポジトリを作り直すと ID が変わり、AssumeRole が原因の見えない形で落ちるため
 variable "repo_owner_id" {
   type        = number
   description = "GitHub のリポジトリ所有者の数値 ID。gh api repos/:owner/:repo --jq .owner.id で取る（TF_VAR_repo_owner_id で渡す）"
@@ -68,10 +51,8 @@ variable "repo_id" {
   description = "GitHub のリポジトリの数値 ID。gh api repos/:owner/:repo --jq .id で取る（TF_VAR_repo_id で渡す）"
 }
 
-// GitHub Actions の OIDC プロバイダは、1 つの AWS アカウントに同じ URL で 1 つしか作れない。
-// すでに別の用途で作ってあるアカウントでは、新しく作ろうとすると apply が「既に存在する」で失敗する。
-// その場合は false にして既存のものを使う。false のときはプロバイダを作らず、destroy でも消さない。
-// true のまま destroy すると、このプロバイダを使っているほかのロールも AssumeRole できなくなる
+// OIDC プロバイダは 1 アカウントに同じ URL で 1 つしか作れない。既にあるなら false にする（作らず、destroy でも消さない）。
+// true で作ったものを destroy すると、このプロバイダを使うほかのロールも AssumeRole できなくなる
 variable "create_oidc_provider" {
   type        = bool
   description = "GitHub Actions の OIDC プロバイダを新しく作るなら true。アカウントにすでにあるものを使うなら false"
@@ -100,8 +81,6 @@ resource "random_id" "suffix" {
   byte_length = 4
 }
 
-// ---- プレビュー用スタックの state 置き場 ----
-
 resource "aws_s3_bucket" "tfstate" {
   bucket        = "${var.name_prefix}-tfstate-${random_id.suffix.hex}"
   force_destroy = true
@@ -122,7 +101,7 @@ resource "aws_s3_bucket_public_access_block" "tfstate" {
   restrict_public_buckets = true
 }
 
-// ---- zip の置き場。Web Functions はコードを S3 からしか受け取らない ----
+// zip の置き場。Web Functions はコードを S3 からしか受け取らない
 
 resource "aws_s3_bucket" "pkg" {
   bucket        = "${var.name_prefix}-pkg-${random_id.suffix.hex}"
@@ -130,7 +109,7 @@ resource "aws_s3_bucket" "pkg" {
 }
 
 resource "aws_s3_bucket_versioning" "pkg" {
-  // バージョニングは必須（revision は versionId でコードをピン留めする）
+  // revision は versionId でコードを固定するので、バージョニングは必須
   bucket = aws_s3_bucket.pkg.id
   versioning_configuration {
     status = "Enabled"
@@ -145,7 +124,7 @@ resource "aws_s3_bucket_public_access_block" "pkg" {
   restrict_public_buckets = true
 }
 
-// Lambda は revision 作成時にこのポリシーを検査し、無ければリクエストを拒否する
+// Lambda は revision の作成時にこのポリシーを確認し、無ければ作成を拒否する
 resource "aws_s3_bucket_policy" "pkg" {
   bucket = aws_s3_bucket.pkg.id
 
@@ -167,8 +146,6 @@ resource "aws_s3_bucket_policy" "pkg" {
   })
 }
 
-// ---- 実行ロール（プレビュー間で共用）----
-
 resource "aws_iam_role" "exec" {
   name = "${var.name_prefix}-exec-${random_id.suffix.hex}"
 
@@ -187,7 +164,7 @@ resource "aws_iam_role_policy_attachment" "exec_basic" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
-// ---- web function 本体（入れ物。設定できるのは名前とタグだけ）----
+// web function 本体は入れ物で、設定できるのは名前とタグだけ
 
 resource "awscc_lambda_web_function" "app" {
   function_name = "${var.name_prefix}-${random_id.suffix.hex}"
@@ -198,15 +175,8 @@ resource "awscc_lambda_web_function" "app" {
   ]
 }
 
-// ---- ロググループ 2 本（本体の名前から決まる）----
-
-// Web Functions はこの 2 本を自動で作るが、自動で作られたものは state に入らず、保持期間も無期限になる。
-// 名前は function_name から決定的に導けるので、先に宣言して Terraform の管理下に置き、保持を 7 日にする。
-// こうすると bootstrap の destroy でロググループも一緒に消え、片付けの手作業が 1 つ減る。
-//
-// 注意: 自動作成が先に起きた環境（この宣言より先に払い出しが走った環境）では、
-// apply が「既に存在する」で失敗する。その場合は apply の前に terraform import で取り込む。
-// 作り直すときも同じで、destroy のあとに払い出しが走ってロググループが自動で作り直されていたら import が先
+// Web Functions が自動で作るロググループは state に入らず保持も無期限なので、先に宣言して 7 日にする。
+// 払い出しが先に走って自動で作られていると apply が「既に存在する」で失敗する。その場合は先に terraform import する
 resource "aws_cloudwatch_log_group" "app" {
   name              = "/aws/lambda/web/${awscc_lambda_web_function.app.function_name}"
   retention_in_days = 7
@@ -217,11 +187,7 @@ resource "aws_cloudwatch_log_group" "app_local" {
   retention_in_days = 7
 }
 
-// ---- GitHub Actions の OIDC ----
-
-// thumbprint は要らない（指定しても無視される）。IAM が信頼済み CA で JWKS の TLS を検証する。
-// thumbprint_list は属性ごと書かない。`[]` を書くと、作成後の plan に thumbprint_list の要素を消す
-// in-place 変更が出ることがある（作成時に AWS 側が値を埋めるためと見られる）
+// thumbprint_list は書かない。不要なうえ、`[]` と書くと作成後の plan に差分が出ることがある
 resource "aws_iam_openid_connect_provider" "github" {
   count = var.create_oidc_provider ? 1 : 0
 
@@ -229,8 +195,7 @@ resource "aws_iam_openid_connect_provider" "github" {
   client_id_list = ["sts.amazonaws.com"]
 }
 
-// create_oidc_provider = false のときは、アカウントにすでにあるプロバイダを URL で引く。
-// 見つからなければ plan の時点で失敗するので、その場合は true にして新しく作る
+// create_oidc_provider = false のときは既存のプロバイダを URL で引く。無ければ plan で失敗する
 data "aws_iam_openid_connect_provider" "github" {
   count = var.create_oidc_provider ? 0 : 1
 
@@ -246,8 +211,7 @@ locals {
 }
 
 resource "aws_iam_role" "ci" {
-  // 下の description は IAM が ASCII / Latin-1 しか受け付けず、日本語だと CreateRole が
-  // ValidationError で落ちる。AWS に送る値は英語にする
+  // description は ASCII / Latin-1 しか通らない。日本語にすると CreateRole が ValidationError で落ちる
   name        = "${var.name_prefix}-ci-${random_id.suffix.hex}"
   description = "Assumed by GitHub Actions via OIDC. Can touch only preview revisions and endpoints."
 
@@ -262,11 +226,9 @@ resource "aws_iam_role" "ci" {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
         }
         StringLike = {
-          // immutable 形式と旧形式の両方を許す。どちらの形式になるかはリポジトリの作成日で決まる（上の変数のコメント）。
-          // 末尾は pull_request イベントに絞る。このロールを使うのは preview.yml と preview-destroy.yml だけで、
-          // どちらも on: pull_request で動く。末尾を :* にすると、同じリポジトリのどのブランチの
-          // どのワークフローからでもこのロールを引き受けられてしまう。
-          // ほかのイベント（push・workflow_dispatch など）から使うワークフローを足すときは、ここにも足す
+          // sub は 2026-07-15 以降に作ったリポジトリだと ID 入りの immutable 形式、それより前は旧形式なので両方許す。
+          // 末尾を :* にするとどのブランチのどのワークフローからでも引き受けられるので、pull_request に絞る。
+          // push など別のイベントで使うワークフローを足すときは、ここにも足す
           "token.actions.githubusercontent.com:sub" = [
             "repo:${var.repo_owner}@${var.repo_owner_id}/${var.repo_name}@${var.repo_id}:pull_request",
             "repo:${var.repo_owner}/${var.repo_name}:pull_request",
@@ -277,19 +239,8 @@ resource "aws_iam_role" "ci" {
   })
 }
 
-// CI に渡す権限。プレビューの払い出しと片付けに要るものだけ。
-//
-// WebFunctionsOnThisFunctionOnly のアクション名は、一次ソース（Service Authorization Reference）で
-// 確かめたものではない。revision と endpoint の操作を名前の規則から推した 8 つで、
-// サービスプレフィックス lambda: も同じく推測である。作者の環境では、払い出し・push による差し替え・
-// endpoint の一覧・片付けが、この 8 つで AccessDenied が出ずに通った。
-// 間違っていても権限が広がる向きにはならず、AccessDenied として表に出る。
-//
-// 操作を足して AccessDenied が出たときの手順:
-//   1. エラーメッセージに出たアクション名を 1 つだけこのリストに足し、bootstrap を apply する
-//   2. 払い出しまたは片付けをやり直す。通るまで 1 と 2 を繰り返す
-// 足す根拠は AccessDenied のメッセージだけにする。推測で先回りして足すと、
-// どの名前が本当に要ったのかが分からなくなる。
+// WebFunctionsOnThisFunctionOnly のアクション名（lambda: の接頭辞を含む）は公式の一覧で確かめておらず、命名規則から推したもの。
+// AccessDenied が出たら、メッセージに出た名前だけを足して bootstrap を apply し直す
 resource "aws_iam_role_policy" "ci" {
   name = "preview-deploy"
   role = aws_iam_role.ci.id
@@ -362,9 +313,8 @@ resource "aws_iam_role_policy" "ci" {
         Resource = [aws_s3_bucket.tfstate.arn, "${aws_s3_bucket.tfstate.arn}/*"]
       },
       {
-        // 時間課金のリソースは CI からは作らせない。プレビューの払い出しに要らないものを明示的に拒否し、
-        // CI ロールが自分の権限を広げる操作（ロールの作成とポリシーの付与）も拒否する。
-        // Allow の範囲を将来うっかり広げても、ここに挙げた操作には届かない
+        // 時間課金のリソース作成と、CI ロールが自分の権限を広げる操作（ロール作成・ポリシー付与）を拒否する。
+        // Allow を将来広げても、ここに挙げた操作には届かない
         Sid    = "DenyBillableInfra"
         Effect = "Deny"
         Action = [
@@ -415,7 +365,6 @@ output "tfstate_bucket" {
 }
 
 output "log_group_names" {
-  // 宣言したロググループ 2 本。Terraform 管理下なので bootstrap の destroy で消える
   value = [
     aws_cloudwatch_log_group.app.name,
     aws_cloudwatch_log_group.app_local.name,

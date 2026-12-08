@@ -1,14 +1,9 @@
-// index.js の振る舞いのテスト。
-//
-// 書き方の約束:
-//   - 本物の index.js を子プロセスで起動し、127.0.0.1 に HTTP で当てる。モックは使わない
-//   - 在庫はプロセス内の配列なので、各テストが自分で子を起動する（テスト間で状態を共有しない）
-//   - 環境変数はテストごとに明示する。親の process.env は引き継がない（helpers/start-app.js）
+// 本物の index.js を子プロセスで起動して HTTP で当てる。在庫はプロセス内にあるので、
+// テストごとに起動し直す。親の process.env は子に引き継がない（helpers/start-app.js）
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { startApp } = require("./helpers/start-app.js");
 
-// 秘匿値は使わない。SHA は 40 桁の固定値、PR 番号も架空の値、ビルド時刻も固定値
 const GIT_SHA = "0123456789abcdef0123456789abcdef01234567";
 const PR_NUMBER = "4242";
 const BUILT_AT = "2026-11-28T00:00:00Z";
@@ -35,7 +30,7 @@ function postForm(app, fields) {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(fields),
-    // 302 そのものを見たいので追いかけない
+    // 302 そのものを見るため、リダイレクトを追わない
     redirect: "manual",
   });
 }
@@ -62,20 +57,19 @@ async function getHtml(app) {
   return res.text();
 }
 
-// 子の標準出力の JSON 行を読む。JSON でない行（警告など）は読み飛ばす
 function logLines(app) {
   const lines = [];
   for (const line of app.stdout().split("\n")) {
     try {
       lines.push(JSON.parse(line));
     } catch {
-      // 読み飛ばす
+      // JSON でない行（警告など）は読み飛ばす
     }
   }
   return lines;
 }
 
-// 標準出力のパイプは HTTP の応答と順序が保証されないので、目的のログが届くまで少し待つ
+// 標準出力は HTTP の応答より遅れて届くことがあるので、ログが出るまで待つ
 async function waitForLog(app, predicate, timeoutMs = 3000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -95,7 +89,7 @@ test("GET /healthz は 7 フィールドを返し、sha は GIT_SHA の先頭 7 
   assert.match(res.headers.get("content-type"), /^application\/json/);
   const body = await res.json();
 
-  // 払い出しのヘルスチェックがこの形を前提にしているので、増減も型の変化も落とす
+  // デプロイ後のヘルスチェックがこの形を前提にしているので、キーの増減も型の変化も落とす
   assert.deepEqual(Object.keys(body).sort(), [
     "built_at",
     "env_id",
@@ -166,7 +160,6 @@ test("POST /items は空の name を 400「品目が空です」で断り、在�
 });
 
 test("POST /items（フォーム）の数量 abc・空文字・-5・1.5 はどれも 400 で、在庫を変えない", async (t) => {
-  // Number() にそのまま渡すと NaN・0・負値・小数として通ってしまう値。どれも 0 以上の整数ではない
   const app = await boot(t);
   for (const qty of ["abc", "", "-5", "1.5"]) {
     const res = await postForm(app, { name: `数量 ${JSON.stringify(qty)}`, qty });
@@ -189,7 +182,6 @@ test("POST /items（JSON 本文）でも追加でき、qty は数値のまま入
 });
 
 test("本文なしの POST /items は 400 で、在庫を変えない", async (t) => {
-  // Content-Type も本文も無いと req.body が undefined のまま届く。品目名が空の入力として扱う
   const app = await boot(t);
   const res = await fetch(`${app.baseUrl}/items`, { method: "POST", redirect: "manual" });
   assert.equal(res.status, 400);
@@ -210,7 +202,6 @@ test("GET / の帯に PR 番号とコミット SHA が出て、title に PR 番�
 });
 
 test("<script> を含む品目名は GET / でエスケープされ、生の <script> が出ない", async (t) => {
-  // endpoint は認証なしの公開 HTTPS なので、誰が書き込んでも画面でスクリプトとして動かないこと
   const app = await boot(t);
   const payload = "<script>alert(1)</script>";
   const res = await postForm(app, { name: payload, qty: "1" });
@@ -225,8 +216,6 @@ test("<script> を含む品目名は GET / でエスケープされ、生の <sc
 });
 
 test("AWS_LAMBDA_HTTP_ENDPOINT があればそのアドレスで listen し、PORT では応答しない", async (t) => {
-  // Lambda Web Functions は host:port を注入し、listen の開始を検証しない。
-  // 固定ポートのほうで待ってしまうと endpoint は Active でもリクエストが届かないので、この分岐を守る
   const app = await boot(t, { env: PREVIEW_ENV, lambdaEndpoint: true });
   assert.notEqual(app.target, `127.0.0.1:${app.port}`, "注入先と PORT は別のポート");
 
@@ -243,8 +232,7 @@ test("AWS_LAMBDA_HTTP_ENDPOINT があればそのアドレスで listen し、PO
 });
 
 test("環境変数由来の値も帯と title でエスケープされる", async (t) => {
-  // PR 番号・SHA・ビルド時刻はワークフローが組んで渡すが、値の中身までは保証しないので入力と同じ扱いにする。
-  // GIT_SHA は先頭 7 文字だけが画面に出るので、その 7 文字に < > " を入れる
+  // 画面に出るのは GIT_SHA の先頭 7 文字だけなので、そこに < > " を入れる
   const app = await boot(t, {
     env: {
       PR_NUMBER: '<b>"7"</b>',
@@ -298,8 +286,6 @@ test("POST /items（JSON 本文）の数量 -1・2.5・\"x\" は 400、\"3\" は
 });
 
 test("追加時のログに品目名が出ず、evt / id / qty / count だけが出る", async (t) => {
-  // 公開 endpoint なので、第三者が入力した文字列をログに残さない。
-  // 品目名にはほかの出力と取り違えない目印の文字列を入れ、標準出力に 1 度も出ないことを見る
   const marker = "log-marker-7f3a9c";
   const app = await boot(t, { env: PREVIEW_ENV });
   const res = await postForm(app, { name: `品目 ${marker}`, qty: "4" });
